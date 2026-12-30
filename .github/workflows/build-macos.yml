@@ -21,7 +21,7 @@ concurrency:
 jobs:
   build-macos:
     name: Build macOS App & DMG
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout encrypted bundle
         uses: actions/checkout@v4
