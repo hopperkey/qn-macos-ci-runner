@@ -1,0 +1,120 @@
+name: Build macOS Encrypted
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      macos_target:
+        description: "macOS target architecture"
+        type: choice
+        default: "aarch64-apple-darwin"
+        options:
+          - "aarch64-apple-darwin"
+          - "universal-apple-darwin"
+
+concurrency:
+  group: build-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos:
+    name: Build macOS App & DMG
+    runs-on: macos-14
+    steps:
+      - name: Checkout encrypted bundle
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust stable with macOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Unpack workspace
+        shell: bash
+        env:
+          QN_VAULT_KEY: ${{ secrets.QN_VAULT_KEY }}
+        run: |
+          set -euo pipefail
+          TARGET="${{ inputs.macos_target || 'aarch64-apple-darwin' }}"
+          echo "MACOS_TARGET=$TARGET" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/work"
+          node scripts/vault_crypto.mjs decrypt payload "$RUNNER_TEMP/source.tar.gz"
+          tar -xzf "$RUNNER_TEMP/source.tar.gz" -C "$RUNNER_TEMP/work"
+          rm -f "$RUNNER_TEMP/source.tar.gz"
+          chmod -R u+rwX "$RUNNER_TEMP/work"
+          LOCK_HASH=$(shasum -a 256 "$RUNNER_TEMP/work/src-tauri/Cargo.lock" | awk '{print $1}')
+          echo "CARGO_LOCK_HASH=$LOCK_HASH" >> "$GITHUB_ENV"
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ${{ runner.temp }}/work/src-tauri/target
+          key: macos-cargo-${{ env.MACOS_TARGET }}-${{ env.CARGO_LOCK_HASH }}
+          restore-keys: |
+            macos-cargo-${{ env.MACOS_TARGET }}-
+
+      - name: Verify and build frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/work/ui-nextjs"
+          npm ci
+          npm run build
+          mkdir -p ../RELEASE_PORTABLE/resources/overlays
+          cp ../src-tauri/resources/overlays/qn_audio_cache.js ../RELEASE_PORTABLE/resources/overlays/qn_audio_cache.js
+          node --experimental-strip-types src/lib/audioCache/__tests__/run.mjs
+          rm -rf ../src-tauri/resources/ui-out
+          mkdir -p ../src-tauri/resources/ui-out
+          cp -R out/. ../src-tauri/resources/ui-out/
+
+      - name: Compile macOS bundle via Tauri v2
+        shell: bash
+        env:
+          CI: "true"
+          APPLE_SIGNING_IDENTITY: "-"
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/work/src-tauri"
+          npx --yes @tauri-apps/cli@2 build --target "$MACOS_TARGET" --bundles dmg,app --config tauri.ci.conf.json
+
+      - name: Seal encrypted macOS artifacts
+        shell: bash
+        env:
+          QN_VAULT_KEY: ${{ secrets.QN_VAULT_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out-stage" "$GITHUB_WORKSPACE/dist-encrypted"
+          find "$RUNNER_TEMP/work/src-tauri/target/$MACOS_TARGET/release/bundle/dmg" -maxdepth 2 -name "*.dmg" -exec cp {} "$RUNNER_TEMP/out-stage/" \;
+          APP_PATH=$(find "$RUNNER_TEMP/work/src-tauri/target/$MACOS_TARGET/release/bundle/macos" -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -n "$APP_PATH" ]; then
+            ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$RUNNER_TEMP/out-stage/QuynhNhu-Studio-macOS-${MACOS_TARGET}-app.zip"
+          fi
+          ls -lh "$RUNNER_TEMP/out-stage"
+          tar -cf "$RUNNER_TEMP/macos-release.tar" -C "$RUNNER_TEMP/out-stage" .
+          node "$GITHUB_WORKSPACE/scripts/vault_crypto.mjs" encrypt "$RUNNER_TEMP/macos-release.tar" "$GITHUB_WORKSPACE/dist-encrypted"
+          ls -lh "$GITHUB_WORKSPACE/dist-encrypted"
+
+      - name: Cleanup ephemeral workspace
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/work" "$RUNNER_TEMP/out-stage" "$RUNNER_TEMP/macos-release.tar" "$RUNNER_TEMP/source.tar.gz"
+
+      - name: Upload sealed artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuynhNhu-Studio-macOS-Encrypted
+          path: dist-encrypted/*.enc
+          retention-days: 7
